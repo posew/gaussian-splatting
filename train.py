@@ -52,6 +52,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     region = target = None
     if opt.target_visibility and not opt.target_box:
         raise ValueError("--target_visibility requires --target_box")
+    if opt.target_protection and not opt.target_box:
+        raise ValueError("--target_protection requires --target_box")
     if opt.target_box:
         if opt.random_background or dataset.white_background or dataset.train_test_exp:
             raise ValueError("The independent target layer requires a black, unexposed base render")
@@ -60,7 +62,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     scene = Scene(dataset, gaussians, initial_region=region)
     if region is not None:
         target = TargetRendering(scene, dataset.source_path, opt.target_visibility,
-                                 water_weight=opt.target_water_weight)
+                                 water_weight=opt.target_water_weight,
+                                 protection=opt.target_protection)
     gaussians.training_setup(opt)
     if checkpoint:
         (model_params, first_iter) = torch.load(checkpoint)

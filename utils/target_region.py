@@ -89,10 +89,24 @@ def ray_bands(camera, samples, device):
 
 
 class TargetRendering:
-    def __init__(self, scene, source, visibility, water_weight=0.035):
+    def __init__(self, scene, source, visibility, water_weight=0.035, protection=""):
         if not np.isfinite(water_weight) or water_weight < 0:
             raise ValueError("target_water_weight must be finite and nonnegative")
         self.water_weight = water_weight
+        self.protection = {}
+        if protection:
+            folder = Path(protection)
+            cameras = scene.getTrainCameras()
+            if {f.name for f in folder.glob("*.png")} != {c.image_name for c in cameras}:
+                raise ValueError("Protection maps must exactly match the training split")
+            for cam in cameras:
+                arr = cv2.imread(str(folder / cam.image_name), cv2.IMREAD_UNCHANGED)
+                if (arr is None or arr.dtype != np.uint8 or
+                        arr.shape != (cam.image_height, cam.image_width)):
+                    raise ValueError(f"Invalid protection map for {cam.image_name}")
+                # Area fraction of protected pixels in the downsampled training view.
+                self.protection[cam.image_name] = torch.from_numpy(arr).to(cam.world_view_transform.device)
+            print(f"[target] protection={folder} views={len(self.protection)} factor=0.25")
         print(f"[target] water_weight={water_weight} background=plate visibility={visibility}")
         self.plates = {}
         self.bands = {}
@@ -140,7 +154,9 @@ class TargetRendering:
         alpha = aux[0]
         composed = image + (1 - alpha) * plate
         agreement = torch.exp(-((gt - plate).square().mean(dim=0)) / (2 * 0.055 ** 2))
-        # D0 uses zero here only. Keep the plate, alpha gradients and ray loss.
+        # Change the water-colour prior alone. Keep plate composition and visibility loss.
+        if self.protection:
+            agreement = agreement * (1.0 - self.protection[name].float() * (0.75 / 255.0))
         penalty = self.water_weight * (agreement * alpha).mean()
         if selected:
             near = [aux[k].flatten().index_select(0, indices).mean()
