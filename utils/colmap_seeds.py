@@ -20,6 +20,9 @@ colmap_seeds.py - 从 COLMAP sparse 生成每帧的 "种子 mask"
 """
 
 import os
+import struct
+from collections import defaultdict
+
 import numpy as np
 import cv2
 
@@ -105,6 +108,200 @@ def build_colmap_seed_masks(source_path: str, target_hw: tuple = None,
                                           radius_px=r_use)
         out[stem] = mask
     return out
+
+
+class TrackSupport:
+    """Rasterize scored training observations on demand, at the render resolution."""
+
+    def __init__(self, names, observations, stats):
+        self._names = names
+        self._observations = observations
+        self.stats = stats
+
+    def mask(self, image_name, height, width, radius_px=15):
+        """Return a float32 mask in [0, 1]; radius_px is at native COLMAP resolution."""
+        mask = np.zeros((height, width), dtype=np.float32)
+        observations = self._observations.get(self._names.get(str(image_name)))
+        if observations is None:
+            return mask
+
+        native_width, native_height, xys, scores = observations
+        scale = np.array([width / native_width, height / native_height])
+        radius = max(3, round(radius_px * min(scale))) if radius_px > 0 else 0
+        # COLMAP's first pixel has center (0.5, 0.5).
+        centers = np.floor(xys * scale).astype(np.int32)
+        for (x, y), score in zip(centers, scores):
+            cv2.circle(mask, (int(x), int(y)), radius, float(score), thickness=-1)
+        return mask
+
+
+def _read_track_cameras(path):
+    from scene.colmap_loader import Camera
+
+    # The training reader's text path asserts PINHOLE. Here both pinhole models are supported.
+    cameras = {}
+    with open(path, encoding="utf-8") as file:
+        for line in file:
+            fields = line.split()
+            if not fields or fields[0].startswith("#"):
+                continue
+            camera_id, model, width, height, *params = fields
+            camera_id = int(camera_id)
+            cameras[camera_id] = Camera(camera_id, model, int(width), int(height),
+                                        np.array(params, dtype=np.float64))
+    return cameras
+
+
+def _track_image_names(extrinsics):
+    aliases = defaultdict(set)
+    exact_names = {}
+    for image_id, image in extrinsics.items():
+        exact_names[image.name] = image_id
+        basename = os.path.basename(image.name)
+        for name in (basename, os.path.splitext(image.name)[0], os.path.splitext(basename)[0]):
+            aliases[name].add(image_id)
+    names = {name: next(iter(ids)) for name, ids in aliases.items() if len(ids) == 1}
+    names.update(exact_names)
+    return names
+
+
+def _score_track(xys, rays, rotations, translations, focals, principal_points):
+    # Least-squares intersection of world rays, with a refit after rejecting bad reprojections.
+    ray_normal = np.eye(3) - rays[:, :, None] * rays[:, None, :]
+    centers = -np.einsum("nji,nj->ni", rotations, translations)
+    ray_rhs = np.einsum("nij,nj->ni", ray_normal, centers)
+    inliers = np.ones(len(xys), dtype=bool)
+    for _ in range(2):
+        try:
+            point = np.linalg.solve(ray_normal[inliers].sum(axis=0), ray_rhs[inliers].sum(axis=0))
+        except np.linalg.LinAlgError:
+            return None
+        projected = rotations @ point + translations
+        depth = projected[:, 2]
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            projected_xys = projected[:, :2] / depth[:, None] * focals + principal_points
+            error = np.linalg.norm(projected_xys - xys, axis=1)
+        accepted = (depth > 0) & (error <= 4.0)
+        if accepted.sum() < 2:
+            return None
+        if np.array_equal(inliers, accepted):
+            break
+        inliers = accepted
+
+    inlier_rays = rays[inliers]
+    min_cosine = np.abs(inlier_rays @ inlier_rays.T).min()
+    parallax_deg = np.degrees(np.arccos(np.clip(min_cosine, 0.0, 1.0)))
+    reprojection_px = np.median(error[inliers])
+    n_views = len(inlier_rays)
+    # Keep tracks without a third-view check below the 0.3 densification threshold.
+    view_score = 0.25 if n_views == 2 else 1.0 - 0.7 * np.exp(-(n_views - 2) / 1.5)
+    angle_score = -np.expm1(-(parallax_deg / 3.0) ** 2)
+    error_score = 1.0 / (1.0 + (reprojection_px / 1.5) ** 2)
+    score = view_score * angle_score * error_score * np.sqrt(inliers.mean())
+    return inliers, float(score), depth
+
+
+def build_track_support(source_path, train_names, depth_samples=None):
+    """Score named training observations, using COLMAP point IDs only to group tracks."""
+    from scene.colmap_loader import read_extrinsics_text, qvec2rotmat
+
+    sparse_dir = os.path.join(source_path, "sparse", "0")
+    try:
+        try:
+            extrinsics, cameras = _read_sparse(source_path)
+        except FileNotFoundError:
+            extrinsics = read_extrinsics_text(os.path.join(sparse_dir, "images.txt"))
+            cameras = _read_track_cameras(os.path.join(sparse_dir, "cameras.txt"))
+    except (OSError, ValueError, IndexError, KeyError, struct.error) as error:
+        return TrackSupport({}, {}, {"status": "unavailable", "reason": str(error)})
+
+    names = _track_image_names(extrinsics)
+    requested = {str(name) for name in train_names}
+    train_ids = sorted({names[name] for name in requested if name in names})
+    dimensions, rotations, translations, focals, principal_points = [], [], [], [], []
+    tracks = defaultdict(list)
+    for image_id in train_ids:
+        image = extrinsics[image_id]
+        camera = cameras.get(image.camera_id)
+        if camera is None or camera.width <= 0 or camera.height <= 0:
+            continue
+        if camera.model == "SIMPLE_PINHOLE" and len(camera.params) == 3:
+            f, cx, cy = camera.params
+            focal = (f, f)
+        elif camera.model == "PINHOLE" and len(camera.params) == 4:
+            fx, fy, cx, cy = camera.params
+            focal = (fx, fy)
+        else:
+            continue
+        quaternion_norm = np.linalg.norm(image.qvec)
+        if (min(focal) <= 0 or quaternion_norm <= 0
+                or not np.isfinite([*camera.params, quaternion_norm, *image.tvec]).all()):
+            continue
+
+        rotation = qvec2rotmat(image.qvec / quaternion_norm)
+        principal_point = (cx, cy)
+        view_index = len(dimensions)
+        dimensions.append((image_id, camera.width, camera.height))
+        rotations.append(rotation)
+        translations.append(image.tvec)
+        focals.append(focal)
+        principal_points.append(principal_point)
+
+        xys = image.xys
+        valid = ((image.point3D_ids >= 0) & (xys >= 0).all(axis=1)
+                 & (xys < [camera.width, camera.height]).all(axis=1))
+        ids, unique_indexes = np.unique(image.point3D_ids[valid], return_index=True)
+        xys = xys[valid][unique_indexes]
+        normalized = (xys - principal_point) / focal
+        rays = np.column_stack((normalized, np.ones(len(xys)))) @ rotation
+        rays /= np.linalg.norm(rays, axis=1, keepdims=True)
+        for point_id, xy, ray in zip(ids, xys, rays):
+            tracks[point_id].append((view_index, xy, ray))
+
+    rotations, translations = np.asarray(rotations), np.asarray(translations)
+    focals, principal_points = np.asarray(focals), np.asarray(principal_points)
+    support_by_view = defaultdict(list)
+    scores = []
+    two_view_tracks = 0
+    for track in tracks.values():
+        if len(track) < 2:
+            continue
+        view_indices, xys, rays = map(np.asarray, zip(*track))
+        result = _score_track(xys, rays, rotations[view_indices], translations[view_indices],
+                              focals[view_indices], principal_points[view_indices])
+        if result is None:
+            continue
+        inliers, score, depth = result
+        if depth_samples is not None and score >= 0.5 and inliers.sum() >= 3:
+            for index in np.flatnonzero(inliers):
+                image_id, width, height = dimensions[view_indices[index]]
+                name = extrinsics[image_id].name
+                u, v = xys[index] / (width, height)
+                depth_samples.setdefault(name, []).append((u, v, depth[index]))
+        scores.append(score)
+        two_view_tracks += int(inliers.sum() == 2)
+        for view_index, xy in zip(view_indices[inliers], xys[inliers]):
+            support_by_view[view_index].append((*xy, score))
+
+    observations = {}
+    for view_index, (image_id, width, height) in enumerate(dimensions):
+        if view_index not in support_by_view:
+            continue
+        scored_xys = np.asarray(support_by_view[view_index], dtype=np.float32)
+        # Draw strong disks last so overlaps always keep the maximum support.
+        scored_xys = scored_xys[np.argsort(scored_xys[:, 2])]
+        observations[image_id] = (width, height, scored_xys[:, :2], scored_xys[:, 2])
+    return TrackSupport(names, observations, {
+        "status": "ready" if observations else "empty",
+        "requested_views": len(requested),
+        "matched_views": len(train_ids),
+        "supported_views": len(dimensions),
+        "views_with_scored_tracks": len(observations),
+        "tracks_seen": len(tracks),
+        "tracks_scored": len(scores),
+        "tracks_above_0_3": int(np.count_nonzero(np.asarray(scores) > 0.3)),
+        "two_view_tracks_scored": two_view_tracks,
+    })
 
 
 # ─────────────────────────────────────────────

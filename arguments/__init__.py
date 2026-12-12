@@ -97,6 +97,8 @@ class OptimizationParams(ParamGroup):
         self.depth_l1_weight_final = 0.01
         self.random_background = False
         self.optimizer_type = "default"
+        self.target_box = ""
+        self.target_visibility = False
         # -- weight-map guided training --
         # W(x) = sharpness(x)^alpha * UDCP_transmission(x)^beta，归一化到 [0, 1]
         # 两个作用点独立开关:
@@ -126,6 +128,7 @@ class OptimizationParams(ParamGroup):
         self.wm_v2_caustic_dilate = 9          # 光斑 mask 扩边像素
         self.wm_v2_colmap_seed_radius = 15     # COLMAP 每个种子画圆的半径
         self.wm_v2_use_colmap_seed = True      # 是否融合 COLMAP 种子
+        self.wm_v2_track_densify = False       # 仅对增密使用训练视角的多视角几何置信度
         super().__init__(parser, "Optimization Parameters")
 
 def get_combined_args(parser : ArgumentParser):

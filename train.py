@@ -49,7 +49,17 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     first_iter = 0
     tb_writer = prepare_output_and_logger(dataset)
     gaussians = GaussianModel(dataset.sh_degree, opt.optimizer_type)
-    scene = Scene(dataset, gaussians)
+    region = target = None
+    if opt.target_visibility and not opt.target_box:
+        raise ValueError("--target_visibility requires --target_box")
+    if opt.target_box:
+        if opt.random_background or dataset.white_background or dataset.train_test_exp:
+            raise ValueError("The independent target layer requires a black, unexposed base render")
+        from utils.target_region import TargetRegion, TargetRendering
+        region = TargetRegion(opt.target_box)
+    scene = Scene(dataset, gaussians, initial_region=region)
+    if region is not None:
+        target = TargetRendering(scene, dataset.source_path, opt.target_visibility)
     gaussians.training_setup(opt)
     if checkpoint:
         (model_params, first_iter) = torch.load(checkpoint)
@@ -72,6 +82,18 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     # 07-19_03 · 恢复 07-05 initial fbe0dfc 的初衷机制 (densify 硬门控)
     # weight_densify_thr=0.0 (默认) 关闭门控, 等价于 loss-only 行为
     weight_map_loader = None
+    track_support = None
+    if opt.wm_v2_track_densify:
+        if not opt.use_weight_map or opt.weight_map_method != "wm_v2" or opt.weight_densify_thr <= 0:
+            raise ValueError("--wm_v2_track_densify requires wm_v2 with weight maps and a positive densify threshold")
+        from utils.colmap_seeds import build_track_support
+        train_names = {cam.image_name for cam in scene.getTrainCameras()}
+        train_names.difference_update(cam.image_name for cam in scene.getTestCameras())
+        track_support = build_track_support(dataset.source_path, train_names)
+        print(f"[weightmap] training-view track support: {track_support.stats}")
+        if track_support.stats["status"] != "ready":
+            print("[weightmap] No usable training tracks; using the wm_v2 densification map.")
+            track_support = None
     if opt.use_weight_map:
         weight_map_loader = WeightMapLoader(
             source_path=dataset.source_path,
@@ -90,6 +112,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             wm_v2_caustic_dilate=getattr(opt, "wm_v2_caustic_dilate", 9),
             wm_v2_colmap_seed_radius=getattr(opt, "wm_v2_colmap_seed_radius", 15),
             wm_v2_use_colmap_seed=getattr(opt, "wm_v2_use_colmap_seed", True),
+            track_support=track_support,
         )
         print(
             f"[weightmap] Enabled: method={getattr(opt,'weight_map_method','legacy')}, "
@@ -153,6 +176,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         # Loss
         gt_image = viewpoint_cam.original_image.cuda()
+        target_loss = 0.0
+        if target is not None:
+            image, target_loss, aux_points = target.composite(
+                viewpoint_cam, gaussians, pipe, render, image, gt_image, iteration)
         weight_map = None  # 保留到 densify 段用
         if weight_map_loader is not None:
             weight_map = weight_map_loader.get(viewpoint_cam, device=image.device)
@@ -166,6 +193,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             ssim_value = ssim(image, gt_image)
 
         loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value)
+        if target is not None:
+            loss = loss + target_loss
 
         # Depth regularization
         Ll1depth_pure = 0.0
@@ -204,6 +233,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
             # Densification
             if iteration < opt.densify_until_iter:
+                if target is not None:
+                    viewspace_point_tensor.grad.add_(aux_points.grad)
                 # Keep track of max radii in image-space for pruning
                 gaussians.max_radii2D[visibility_filter] = torch.max(gaussians.max_radii2D[visibility_filter], radii[visibility_filter])
 
@@ -228,7 +259,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     ndc = proj[:, :2] / (proj[:, 3:4] + 1e-8)
                     px = ((ndc[:, 0] + 1.0) * 0.5 * W).long().clamp(0, W - 1)
                     py = ((ndc[:, 1] + 1.0) * 0.5 * H).long().clamp(0, H - 1)
-                    vis_weights = weight_map[0, py, px]
+                    densify_map = weight_map_loader.densification_map(viewpoint_cam, weight_map)
+                    vis_weights = densify_map[0, py, px]
                     high_conf_mask = vis_weights > opt.weight_densify_thr
                     # 构造与全部高斯同长度的 bool mask, 只标记"可见 且 高权重"的
                     N_all = gaussians.get_xyz.shape[0]
@@ -258,6 +290,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 else:
                     gaussians.optimizer.step()
                     gaussians.optimizer.zero_grad(set_to_none = True)
+                if region is not None:
+                    region.constrain(gaussians.get_xyz)
 
             if (iteration in checkpoint_iterations):
                 print("\n[ITER {}] Saving Checkpoint".format(iteration))

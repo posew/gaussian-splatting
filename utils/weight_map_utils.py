@@ -454,7 +454,7 @@ def compute_wm_v2(
         caustic      = caustic_mask(img)                       # M1.2
         seed         = colmap_seed_mask (外部提供, M1.3)       # M1.3
         wm_step1     = wm_kmeans_ab * (1 - caustic)
-        wm_final     = maximum(wm_step1, seed)                 # 种子无条件覆盖
+        wm_final     = maximum(wm_step1, seed * (1 - caustic))
 
     返回 dict:
         {'wm': (H,W), 'kmeans_ab': (H,W), 'caustic': (H,W), 'seed': (H,W) or None}
@@ -513,6 +513,7 @@ class WeightMapLoader:
         wm_v2_caustic_dilate: int = 7,
         wm_v2_colmap_seed_radius: int = 15,
         wm_v2_use_colmap_seed: bool = True,
+        track_support=None,
     ):
         self.source_path = source_path
         self.mode = mode
@@ -532,6 +533,8 @@ class WeightMapLoader:
         self.wm_v2_use_colmap_seed = wm_v2_use_colmap_seed
         self.weight_map_dir = os.path.join(source_path, weight_map_dir)
         self._cache = {}
+        self.track_support = track_support
+        self._densify_cache = {}
         self._sfm_kde_maps = None  # dict[stem] = (H, W) float32, 首次 get() 触发
         self._colmap_seed_masks = None  # dict[stem] = (H, W) uint8, wm_v2 首次触发
 
@@ -704,6 +707,8 @@ class WeightMapLoader:
         H, W = img_bgr.shape[:2]
         self._ensure_colmap_seeds((H, W))
         seed = self._colmap_seed_masks.get(viewpoint_cam.image_name, None)
+        if seed is None:
+            seed = self._colmap_seed_masks.get(os.path.splitext(viewpoint_cam.image_name)[0], None)
         result = compute_wm_v2(
             img_bgr,
             colmap_seed_mask=seed,
@@ -712,7 +717,18 @@ class WeightMapLoader:
             caustic_thr_chroma=self.wm_v2_caustic_chroma,
             caustic_dilate=self.wm_v2_caustic_dilate,
         )
+        if self.track_support is not None:
+            support = self.track_support.mask(viewpoint_cam.image_name, H, W, self.wm_v2_colmap_seed_radius)
+            appearance = result["kmeans_ab"] * (1.0 - result["caustic"])
+            # A repeatable highlight can support a surface even if its RGB value is unreliable.
+            densify_map = np.maximum(appearance, support)
+            self._densify_cache[viewpoint_cam.image_name] = torch.from_numpy(densify_map).unsqueeze(0)
         return result["wm"]
+
+    def densification_map(self, viewpoint_cam, photometric_map):
+        if self.track_support is None:
+            return photometric_map
+        return self._densify_cache[viewpoint_cam.image_name].to(photometric_map.device)
 
     def _read_bgr(self, viewpoint_cam):
         """从 cam 拿到 BGR uint8 图 (优先原图路径, fallback 到 tensor 反推)"""
