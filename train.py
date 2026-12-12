@@ -59,7 +59,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         region = TargetRegion(opt.target_box)
     scene = Scene(dataset, gaussians, initial_region=region)
     if region is not None:
-        target = TargetRendering(scene, dataset.source_path, opt.target_visibility)
+        target = TargetRendering(scene, dataset.source_path, opt.target_visibility,
+                                 water_weight=opt.target_water_weight)
     gaussians.training_setup(opt)
     if checkpoint:
         (model_params, first_iter) = torch.load(checkpoint)

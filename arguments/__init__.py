@@ -99,6 +99,7 @@ class OptimizationParams(ParamGroup):
         self.optimizer_type = "default"
         self.target_box = ""
         self.target_visibility = False
+        self.target_water_weight = 0.035
         # -- weight-map guided training --
         # W(x) = sharpness(x)^alpha * UDCP_transmission(x)^beta，归一化到 [0, 1]
         # 两个作用点独立开关:

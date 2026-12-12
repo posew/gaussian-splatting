@@ -89,7 +89,11 @@ def ray_bands(camera, samples, device):
 
 
 class TargetRendering:
-    def __init__(self, scene, source, visibility):
+    def __init__(self, scene, source, visibility, water_weight=0.035):
+        if not np.isfinite(water_weight) or water_weight < 0:
+            raise ValueError("target_water_weight must be finite and nonnegative")
+        self.water_weight = water_weight
+        print(f"[target] water_weight={water_weight} background=plate visibility={visibility}")
         self.plates = {}
         self.bands = {}
         self.next_pair = {}
@@ -136,7 +140,8 @@ class TargetRendering:
         alpha = aux[0]
         composed = image + (1 - alpha) * plate
         agreement = torch.exp(-((gt - plate).square().mean(dim=0)) / (2 * 0.055 ** 2))
-        penalty = 0.035 * (agreement * alpha).mean()
+        # D0 uses zero here only. Keep the plate, alpha gradients and ray loss.
+        penalty = self.water_weight * (agreement * alpha).mean()
         if selected:
             near = [aux[k].flatten().index_select(0, indices).mean()
                     for k, (_, indices) in enumerate(selected, 1)]
